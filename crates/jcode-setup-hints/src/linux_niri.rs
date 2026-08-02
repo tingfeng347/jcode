@@ -236,41 +236,39 @@ pub(crate) struct SpliceResult {
 /// `config`'s `binds { }` section.
 ///
 /// Behavior:
-/// - If a previous managed region (between the sentinels) exists, replace it in
-///   place. This keeps re-installs idempotent and position-stable.
-/// - Otherwise, insert the block just inside the opening `binds {` line.
-/// - If there is no `binds {` block at all, append a fresh `binds { ... }` at
-///   the end of the file.
+/// - Remove a previous managed region (between the sentinels), wherever an
+///   older jcode version placed it.
+/// - Insert the block just inside the opening top-level `binds {` line.
+/// - If there is no top-level `binds {` block, append a fresh `binds { ... }`
+///   at the end of the file. Nested blocks such as `recent-windows.binds` are
+///   not valid targets for global spawn actions.
 ///
 /// Returns `changed = false` (and the original text) when the existing managed
 /// region already equals `block`, so callers can skip a no-op write.
 pub(crate) fn splice_managed_block(config: &str, block: &str) -> SpliceResult {
-    // 1) Replace an existing managed region if present.
-    if let (Some(begin_idx), Some(end_line_end)) = find_managed_region(config) {
-        // begin_idx is the byte offset of the start of the BEGIN line; the
-        // managed region runs through the end of the END line (including its
-        // trailing newline). Re-emit `block` plus that newline so the result is
-        // byte-identical to a fresh insert (keeps re-installs idempotent).
-        let before = &config[..begin_idx];
-        let after = &config[end_line_end..];
-        let new_text = format!("{before}{block}\n{after}");
-        let changed = new_text != config;
-        return SpliceResult {
-            text: new_text,
-            changed,
-        };
-    }
+    let original = config;
+    // Remove first, then choose the target again. Besides keeping a correctly
+    // installed block idempotent, this repairs configs written by older jcode
+    // versions that inserted the region into a nested `binds` node.
+    let config_without_managed;
+    let config = if let (Some(begin_idx), Some(end_line_end)) = find_managed_region(config) {
+        config_without_managed = format!("{}{}", &config[..begin_idx], &config[end_line_end..]);
+        config_without_managed.as_str()
+    } else {
+        config
+    };
 
-    // 2) Insert just inside an existing `binds {` block.
+    // Insert just inside an existing top-level `binds {` block.
     if let Some(insert_at) = binds_block_insert_point(config) {
         let before = &config[..insert_at];
         let after = &config[insert_at..];
         // Terminate the block with a newline so the END sentinel never runs into
         // the following bind line (which would later swallow it on replace).
         let new_text = format!("{before}{block}\n{after}");
+        let changed = new_text != original;
         return SpliceResult {
             text: new_text,
-            changed: true,
+            changed,
         };
     }
 
@@ -283,9 +281,10 @@ pub(crate) fn splice_managed_block(config: &str, block: &str) -> SpliceResult {
     new_text.push_str(block);
     new_text.push('\n');
     new_text.push_str("}\n");
+    let changed = new_text != original;
     SpliceResult {
         text: new_text,
-        changed: true,
+        changed,
     }
 }
 
@@ -311,13 +310,19 @@ fn find_managed_region(config: &str) -> (Option<usize>, Option<usize>) {
     (Some(line_start), Some(line_end))
 }
 
-/// Byte offset just after the first `binds {` opening line's newline, i.e. the
-/// point to insert new binds so they land inside the block. Returns `None` if no
-/// `binds {` block exists.
+/// Byte offset just after the first top-level `binds {` opening line's newline.
+/// Nested `binds` nodes have compositor-specific schemas and cannot contain
+/// global spawn actions.
 fn binds_block_insert_point(config: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut lexical = KdlLexicalState::default();
     for (idx, line) in line_offsets(config) {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("binds") && trimmed.trim_end().ends_with('{') {
+        if depth == 0
+            && lexical.is_normal()
+            && trimmed.starts_with("binds")
+            && trimmed.trim_end().ends_with('{')
+        {
             // Insert right after this line's terminating newline.
             let after_line = idx + line.len();
             // line includes no newline; advance past it if present.
@@ -327,8 +332,95 @@ fn binds_block_insert_point(config: &str) -> Option<usize> {
                 after_line
             });
         }
+        lexical.scan_line(line, &mut depth);
     }
     None
+}
+
+#[derive(Default)]
+struct KdlLexicalState {
+    quoted: bool,
+    escaped: bool,
+    block_comment_depth: usize,
+    raw_string_hashes: Option<usize>,
+}
+
+impl KdlLexicalState {
+    fn is_normal(&self) -> bool {
+        !self.quoted && self.block_comment_depth == 0 && self.raw_string_hashes.is_none()
+    }
+
+    fn scan_line(&mut self, line: &str, depth: &mut usize) {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if let Some(hashes) = self.raw_string_hashes {
+                if bytes[i] == b'"'
+                    && (0..hashes).all(|offset| bytes.get(i + 1 + offset) == Some(&b'#'))
+                {
+                    self.raw_string_hashes = None;
+                    i += hashes + 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if self.block_comment_depth > 0 {
+                match bytes.get(i..i + 2) {
+                    Some(b"/*") => {
+                        self.block_comment_depth += 1;
+                        i += 2;
+                    }
+                    Some(b"*/") => {
+                        self.block_comment_depth -= 1;
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+                continue;
+            }
+            if self.quoted {
+                if self.escaped {
+                    self.escaped = false;
+                } else if bytes[i] == b'\\' {
+                    self.escaped = true;
+                } else if bytes[i] == b'"' {
+                    self.quoted = false;
+                }
+                i += 1;
+                continue;
+            }
+
+            match bytes.get(i..i + 2) {
+                Some(b"//") => break,
+                Some(b"/*") => {
+                    self.block_comment_depth = 1;
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+            if bytes[i] == b'r' {
+                let mut quote = i + 1;
+                while bytes.get(quote) == Some(&b'#') {
+                    quote += 1;
+                }
+                if bytes.get(quote) == Some(&b'"') {
+                    self.raw_string_hashes = Some(quote - i - 1);
+                    i = quote + 1;
+                    continue;
+                }
+            }
+            match bytes[i] {
+                b'"' => self.quoted = true,
+                b'{' => *depth += 1,
+                b'}' => *depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            i += 1;
+        }
+        self.escaped = false;
+    }
 }
 
 /// Iterate `(byte_offset, line_without_newline)` pairs.
@@ -448,6 +540,67 @@ mod tests {
         let binds_idx = res.text.find("binds {").unwrap();
         let begin_idx = res.text.find(NIRI_BLOCK_BEGIN).unwrap();
         assert!(begin_idx > binds_idx);
+    }
+
+    #[test]
+    fn splice_ignores_nested_recent_windows_binds_block() {
+        let cfg = r#"recent-windows {
+    binds {
+        Mod+Tab { next-window; }
+        Mod+Shift+Tab { previous-window; }
+    }
+}
+
+include "binds.kdl"
+"#;
+        let block = render_niri_block(
+            &[hk("alt+;", "/home/u", "home", false)],
+            "/bin/jcode",
+            "kitty",
+            "    ",
+        )
+        .unwrap();
+
+        let res = splice_managed_block(cfg, &block);
+
+        let recent_windows_end = res.text.find("}\n\ninclude").unwrap();
+        let begin_idx = res.text.find(NIRI_BLOCK_BEGIN).unwrap();
+        assert!(
+            begin_idx > recent_windows_end,
+            "managed global binds must not be inserted into recent-windows: {}",
+            res.text
+        );
+        assert_eq!(res.text.matches("binds {").count(), 2);
+    }
+
+    #[test]
+    fn splice_relocates_managed_region_out_of_nested_binds_block() {
+        let old_block = render_niri_block(
+            &[hk("alt+;", "/home/u/old", "old", false)],
+            "/bin/jcode",
+            "kitty",
+            "        ",
+        )
+        .unwrap();
+        let cfg = format!(
+            "recent-windows {{\n    binds {{\n{old_block}\n        Mod+Tab {{ next-window; }}\n    }}\n}}\n"
+        );
+        let new_block = render_niri_block(
+            &[hk("alt+;", "/home/u/new", "new", false)],
+            "/bin/jcode",
+            "kitty",
+            "    ",
+        )
+        .unwrap();
+
+        let res = splice_managed_block(&cfg, &new_block);
+
+        let recent_windows_end = res.text.find("}\n\nbinds {").unwrap();
+        let begin_idx = res.text.find(NIRI_BLOCK_BEGIN).unwrap();
+        assert!(begin_idx > recent_windows_end);
+        assert_eq!(res.text.matches(NIRI_BLOCK_BEGIN).count(), 1);
+        assert!(res.text.contains("/home/u/new"));
+        assert!(!res.text.contains("/home/u/old"));
     }
 
     #[test]
